@@ -35,4 +35,11 @@ Accede a la hoja pública y crea tu copia personal desde este enlace: `[Pegar en
 En el desarrollo de este recurso se han utilizado herramientas de inteligencia artificial como apoyo para [generación de borrador del código, depuración de errores y revisión de la documentación]. Todo el código, las fórmulas y los resultados numéricos han sido revisados, depurados y validados manualmente.
 
 ## Licencia
-Ver archivo LICENSE
+
+Esta obra, *Simulador de Flexión, Torsión y Verificación de Vigas Isostáticas*, de Sergio Fuentes del Toro, está bajo una licencia [Creative Commons Reconocimiento-NoComercial-CompartirIgual 4.0 Internacional (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.es).
+
+- **Atribución (BY):** menciona la autoría, enlaza a este repositorio/licencia e indica si has hecho cambios.
+- **NoComercial (NC):** solo para usos no comerciales.
+- **CompartirIgual (SA):** si modificas o amplías el recurso, compártelo con la misma licencia.
+
+Texto legal completo: [legalcode.es](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode.es) · Ver archivo [`LICENSE`](LICENSE).
