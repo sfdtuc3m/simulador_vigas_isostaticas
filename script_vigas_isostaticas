@@ -1,0 +1,897 @@
+/**
+ * Simulador de Flexión, Torsión y Verificación de Vigas Isostáticas
+ * Autor/a: Sergio Fuentes del Toro (2026)
+ * Licencia: CC BY-NC-SA 4.0 — https://creativecommons.org/licenses/by-nc-sa/4.0/deed.es
+ */
+
+ * -----------------------------------------------------------------------------
+ *  Modelo: viga biapoyada. Apoyo A en x = 0 y apoyo B en x = L.
+ *  Cargas (se pueden COMBINAR; se suman por superposición):
+ *    - Carga PUNTUAL P (kN) a una distancia a (m) del apoyo A (0 si no hay).
+ *    - Carga DISTRIBUIDA uniforme q (kN/m) en toda la luz (0 si no hay).
+ *    - Excentricidad e (mm): distancia horizontal entre la línea de acción de
+ *      las cargas y el eje de la viga. Si e > 0 las cargas retuercen la viga.
+ *  Hipótesis de torsión (isostática): el apoyo A impide el giro de la viga
+ *  sobre su eje y el apoyo B lo permite: todo el par torsor viaja hasta A.
+ *
+ *  Unidades internas: N y mm (1 MPa = 1 N/mm² ; 1 kN/m = 1 N/mm).
+ *  Convenio de signos:
+ *    - V(x) > 0 si las fuerzas a la izquierda de la sección suben.
+ *    - M(x) > 0 si tracciona la fibra inferior (la viga "sonríe").
+ *    - Flecha δ(x) > 0 hacia abajo (la deformada se dibuja hacia abajo).
+ *
+ *  La hoja se organiza en PASOS para el alumno:
+ *    1) Datos  ·  Ayuda visual de la sección (b, h, e)
+ *    2) Esquema de la viga  3) Resultados  4) ¿Es segura?
+ *    5) Diagramas V(x), M(x), T(x) y deformada, con el mismo eje x.
+ *
+ *  Todo se calcula con FÓRMULAS (se actualiza solo). El script construye la
+ *  hoja una vez (configurarSimulador) y redibuja los gráficos al editar.
+ *
+ *  Funciones públicas:
+ *    configurarSimulador()  -> crea/reconstruye las hojas Dashboard y Datos
+ *    calcularYGraficar()    -> comprueba los datos y redibuja los gráficos
+ *    cargarEjemplo()        -> restablece un ejemplo y recalcula
+ * =============================================================================
+ */
+
+// --- Hojas ---------------------------------------------------------------------
+const HOJA_DASH = 'Dashboard';
+const HOJA_DATOS = 'Datos';
+
+// --- Parámetros de cálculo -------------------------------------------------------
+const N_PUNTOS = 100;            // puntos equiespaciados de 0 a L
+const N_FILAS = N_PUNTOS + 2;    // + 2 puntos para los saltos en x = a
+const LIMITE_FLECHA = 300;       // flecha admisible = L / 300
+
+// --- Rejilla del Dashboard ---------------------------------------------------------
+// La hoja se dibuja sobre 41 columnas estrechas (g = 0..40) desde la columna B.
+// En el esquema, el apoyo A está en la columna g = 3 y el B en g = 38.
+const N_COLS = 41;
+const ANCHO_CELDA = 24;          // px
+const G_A = 3;
+const G_B = 38;
+const TRAMOS = G_B - G_A;        // 35 divisiones entre A y B
+const G_CENTRO = 21;             // columna central
+
+// --- Textos de estado --------------------------------------------------------------
+const TXT_OK = '✔ Datos correctos';
+const TXT_SEGURA = 'ESTRUCTURA SEGURA';
+const TXT_RIESGO = 'RIESGO DE FALLO POR FLEXIÓN';
+const TXT_FLECHA_OK = 'FLECHA ADMISIBLE';
+const TXT_FLECHA_KO = 'FLECHA EXCESIVA';
+const TXT_NO_VALIDO = 'DATOS NO VÁLIDOS';
+
+// --- Colores -------------------------------------------------------------------------
+const AZUL_OSCURO = '#1F3864';
+const AMARILLO = '#FFF2CC';
+const AZUL_CLARO = '#DDEBF7';
+const GRIS_CLARO = '#F2F2F2';
+const GRIS_BORDE = '#A6A6A6';
+const ROJO_CARGA = '#C00000';
+const MORADO = '#7030A0';
+const VERDE_DEF = '#2E7D32';
+
+// --- Celdas de ENTRADA (columna P = valor) -----------------------------------------
+const IN = {
+  L: 'P8', P: 'P9', a: 'P10', q: 'P11', e: 'P12',
+  b: 'P13', h: 'P14', E: 'P15', fy: 'P16', g: 'P17'
+};
+const FILA_IN_1 = 8;                   // primera fila de datos
+const FILA_IN_N = 17;                  // última fila de datos
+const CHK = 'P18';                     // comprobación de datos
+
+// --- Filas de cada bloque -------------------------------------------------------------
+const F_AYUDA = 20;                    // ayuda visual de la sección (20..34)
+const F_PASO2 = 36;                    // esquema de la viga (36..48)
+const F_PASO3 = 50;                    // resultados (50..63)
+const F_PASO4 = 65;                    // autoevaluación (65..73)
+const F_PASO5 = 75;                    // diagramas (75..)
+const FILAS_GRAF = [76, 90, 104, 118]; // V, M, T, deformada
+const F_NOTAS = 133;
+
+// --- Celdas de RESULTADOS (columna O = valor) ---------------------------------------
+const R = {
+  RA: 'O52', RB: 'O53', V: 'O54', M: 'O55', T: 'O56', I: 'O57',
+  W: 'O58', S: 'O59', SA: 'O60', TAU: 'O61', D: 'O62', DL: 'O63'
+};
+
+// --- Autoevaluación -----------------------------------------------------------------
+const EST = 'O66';       // resistencia
+const EST_F = 'O67';     // rigidez
+const APROV = 'O68';     // aprovechamiento
+const COEF = 'AI68';     // coeficiente de seguridad real
+const MSG = 'O69';       // mensaje pedagógico
+
+// --- Condiciones y rangos reutilizados en las fórmulas -----------------------------------
+const OK = '$P$18="' + TXT_OK + '"';     // los datos son válidos
+const NO_OK = '$P$18<>"' + TXT_OK + '"'; // hay algún dato no válido
+const RX = `${HOJA_DATOS}!$A$2:$A$${N_FILAS + 1}`;   // x
+const RM = `${HOJA_DATOS}!$C$2:$C$${N_FILAS + 1}`;   // M(x)
+const RD = `${HOJA_DATOS}!$E$2:$E$${N_FILAS + 1}`;   // δ(x)
+
+
+/* =============================================================================
+ *  MENÚ Y DISPARADORES
+ * ============================================================================= */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('🧮 Simulador de vigas')
+    .addItem('Calcular y graficar', 'calcularYGraficar')
+    .addItem('Cargar ejemplo', 'cargarEjemplo')
+    .addSeparator()
+    .addItem('Configurar simulador (reconstruir hojas)', 'configurarSimulador')
+    .addToUi();
+}
+
+// Al cambiar un dato se redibujan los gráficos (títulos y escala del eje x)
+function onEdit(e) {
+  try {
+    const sh = e.range.getSheet();
+    if (sh.getName() !== HOJA_DASH) return;
+    const fila = e.range.getRow();
+    if (fila < FILA_IN_1 || fila > FILA_IN_N) return;
+    const datos = e.source.getSheetByName(HOJA_DATOS);
+    if (!datos) return;
+    SpreadsheetApp.flush();
+    dibujarGraficos_(sh, datos);
+  } catch (err) {
+    // Si algo falla aquí, el alumno siempre puede usar el menú
+  }
+}
+
+
+/* =============================================================================
+ *  1) CONFIGURACIÓN: construye el simulador completo
+ * ============================================================================= */
+function configurarSimulador() {
+  const ss = SpreadsheetApp.getActive();
+  const ui = SpreadsheetApp.getUi();
+
+  if (ss.getSheetByName(HOJA_DASH)) {
+    const resp = ui.alert('Configurar simulador',
+      'Se van a reconstruir las hojas «' + HOJA_DASH + '» y «' + HOJA_DATOS +
+      '» (se perderán sus datos actuales). ¿Continuar?', ui.ButtonSet.YES_NO);
+    if (resp !== ui.Button.YES) return;
+  }
+
+  // Las fórmulas se escriben con sintaxis inglesa (comas y punto decimal).
+  // Para que funcionen con cualquier configuración regional (p. ej. España,
+  // que usa ";" y ","), se cambia temporalmente la hoja a inglés (EE. UU.)
+  // y después se restaura la configuración original: Google traduce
+  // automáticamente las fórmulas ya escritas.
+  const regionOriginal = ss.getSpreadsheetLocale();
+  ss.setSpreadsheetLocale('en_US');
+  SpreadsheetApp.flush();
+
+  let dash, datos;
+  try {
+    dash = prepararHoja_(ss, HOJA_DASH);
+    datos = prepararHoja_(ss, HOJA_DATOS);
+
+    construirDashboard_(dash);
+    construirAyudaSeccion_(dash);
+    construirEsquema_(dash);
+    construirDatos_(datos);
+    aplicarValidaciones_(dash);
+    aplicarFormatoCondicional_(dash);
+    eliminarHojaVaciaInicial_(ss);
+    SpreadsheetApp.flush();
+  } finally {
+    ss.setSpreadsheetLocale(regionOriginal);
+    SpreadsheetApp.flush();
+  }
+
+  dibujarGraficos_(dash, datos);
+  ss.setActiveSheet(dash);
+  ss.toast('Simulador configurado. Modifica las celdas amarillas.', 'Simulador de vigas', 6);
+}
+
+
+/* =============================================================================
+ *  2) CALCULAR Y GRAFICAR
+ * ============================================================================= */
+function calcularYGraficar() {
+  const ss = SpreadsheetApp.getActive();
+  const dash = ss.getSheetByName(HOJA_DASH);
+  const datos = ss.getSheetByName(HOJA_DATOS);
+
+  if (!dash || !datos) {
+    SpreadsheetApp.getUi().alert('No existen las hojas del simulador. Ejecuta primero ' +
+      '«Configurar simulador» desde el menú 🧮 Simulador de vigas.');
+    return;
+  }
+
+  SpreadsheetApp.flush();
+  dibujarGraficos_(dash, datos);
+
+  const estadoDatos = String(dash.getRange(CHK).getDisplayValue());
+  if (estadoDatos !== TXT_OK) {
+    SpreadsheetApp.getUi().alert('Revisa los datos de entrada', estadoDatos,
+      SpreadsheetApp.getUi().ButtonSet.OK);
+    return;
+  }
+
+  const resumen = dash.getRange(EST).getDisplayValue() + ' · ' +
+    dash.getRange(EST_F).getDisplayValue() + ' · σmáx = ' +
+    dash.getRange(R.S).getDisplayValue() + ' MPa';
+  ss.toast(resumen, 'Cálculo completado', 6);
+}
+
+
+/* =============================================================================
+ *  3) CARGAR EJEMPLO
+ * ============================================================================= */
+function cargarEjemplo() {
+  const dash = SpreadsheetApp.getActive().getSheetByName(HOJA_DASH);
+  if (!dash) {
+    configurarSimulador();
+    return;
+  }
+  escribirEjemplo_(dash);
+  calcularYGraficar();
+}
+
+function escribirEjemplo_(dash) {
+  // L, P, a, q, e, b, h, E, σy, γ
+  dash.getRange('P8:P17').setValues([
+    [6], [20], [2], [5], [50], [100], [200], [210], [275], [1.5]
+  ]);
+}
+
+
+/* =============================================================================
+ *  CONSTRUCCIÓN DEL DASHBOARD
+ * ============================================================================= */
+function construirDashboard_(sh) {
+  sh.setHiddenGridlines(true);
+  asegurarTamano_(sh, F_NOTAS + 5, col_(N_COLS - 1));
+  sh.setColumnWidth(1, 15);
+  sh.setColumnWidths(2, N_COLS, ANCHO_CELDA);
+
+  // --- Título e instrucciones ---------------------------------------------------
+  const tit = bloque_(sh, 2, 0, 40);
+  poner_(tit, 'SIMULADOR DE FLEXIÓN, TORSIÓN Y VERIFICACIÓN DE VIGAS ISOSTÁTICAS');
+  tit.setFontSize(16).setFontWeight('bold').setFontColor('#FFFFFF').setBackground(AZUL_OSCURO)
+    .setHorizontalAlignment('center').setVerticalAlignment('middle');
+  sh.setRowHeight(2, 40);
+
+  const sub = bloque_(sh, 3, 0, 40);
+  poner_(sub, 'Tecnología e Ingeniería II · 2.º Bachillerato — Viga biapoyada: apoyo A a la izquierda (x = 0) y apoyo B a la derecha (x = L).');
+  sub.setFontStyle('italic').setFontColor('#404040').setHorizontalAlignment('center');
+
+  const ins = bloque_(sh, 4, 0, 40);
+  poner_(ins, 'CÓMO SE USA:  ① Cambia SOLO las celdas amarillas (puedes poner carga puntual P, repartida q o las dos).  ' +
+    '② Mira los dibujos para entender cada dato.  ③ Lee los resultados y su significado.  ' +
+    '④ Comprueba si la viga es segura y sigue los consejos.  ⑤ Interpreta los diagramas.');
+  ins.setWrap(true).setFontSize(10).setBackground('#E2EFDA').setVerticalAlignment('middle');
+  sh.setRowHeight(4, 38);
+
+  // --- PASO 1: DATOS ---------------------------------------------------------------
+  encabezado_(sh, 6, 'PASO 1 · DEFINE LA VIGA Y LAS CARGAS (cambia solo las celdas amarillas)');
+  cabeceraTabla_(sh, 7, [[0, 13, 'Dato'], [14, 18, 'Valor'], [19, 21, 'Unidad'], [22, 40, '¿Qué es? (mira los dibujos de abajo)']]);
+
+  const entradas = [
+    ['Luz de la viga  L', 'm', 'Distancia entre los apoyos A y B (ver esquema del PASO 2).'],
+    ['Carga puntual  P', 'kN', 'Fuerza concentrada en un punto, hacia abajo. Pon 0 si no hay carga puntual.'],
+    ['Posición de la carga puntual  a', 'm',
+      '=IF(N(P9)>0,"Distancia desde el apoyo A hasta la carga P (0 ≤ a ≤ L). Ver esquema del PASO 2.","— No se usa: no hay carga puntual (P = 0).")'],
+    ['Carga repartida  q', 'kN/m', 'Carga por cada metro de viga, de A a B. Pon 0 si no hay. Se puede combinar con P.'],
+    ['Excentricidad de las cargas  e', 'mm', 'Distancia horizontal entre el eje de la viga ⊕ y la línea por donde bajan las cargas (ver dibujo). 0 = carga centrada.'],
+    ['Ancho de la sección  b', 'mm', 'Medida HORIZONTAL de la sección de la viga (ver dibujo).'],
+    ['Alto (canto) de la sección  h', 'mm', 'Medida VERTICAL de la sección (ver dibujo). Es la que más influye.'],
+    ['Módulo de elasticidad  E', 'GPa', 'Rigidez del material. Acero 210 · Aluminio 70 · Madera ≈ 11.'],
+    ['Límite elástico  σy', 'MPa', 'Tensión a partir de la cual el material no recupera su forma. Acero S275: 275.'],
+    ['Coeficiente de seguridad  γ', '–', 'Margen de seguridad exigido (habitualmente 1,5).']
+  ];
+  entradas.forEach((d, i) => {
+    const fila = FILA_IN_1 + i;
+    poner_(bloque_(sh, fila, 0, 13), d[0]);
+    bloque_(sh, fila, 14, 18).setBackground(AMARILLO).setFontColor('#0000FF')
+      .setFontWeight('bold').setHorizontalAlignment('center');
+    poner_(bloque_(sh, fila, 19, 21), d[1]);
+    poner_(bloque_(sh, fila, 22, 40), d[2]);
+    sh.getRange(fila, col_(19)).setHorizontalAlignment('center');
+    sh.getRange(fila, col_(22)).setFontSize(9).setWrap(true).setFontColor('#404040');
+    sh.setRowHeight(fila, 28);
+  });
+  escribirEjemplo_(sh);
+  bordes_(zona_(sh, 7, 0, 40, entradas.length + 1));
+  zona_(sh, FILA_IN_1, 0, 40, entradas.length).setVerticalAlignment('middle');
+
+  // Comprobación de datos (evita divisiones por cero y datos absurdos)
+  poner_(bloque_(sh, 18, 0, 13), 'Comprobación de los datos');
+  sh.getRange(18, col_(0)).setFontWeight('bold');
+  bloque_(sh, 18, 14, 40).setHorizontalAlignment('center').setFontWeight('bold');
+  sh.getRange(CHK).setFormula(
+    '=IFS(' +
+    'N(P8)<=0,"⚠ La luz L debe ser mayor que 0 (con L = 0 se dividiría por cero)",' +
+    'N(P9)<0,"⚠ La carga puntual P no puede ser negativa (pon 0 si no hay)",' +
+    'N(P11)<0,"⚠ La carga repartida q no puede ser negativa (pon 0 si no hay)",' +
+    'AND(N(P9)=0,N(P11)=0),"⚠ Pon al menos una carga: P o q deben ser mayores que 0",' +
+    'AND(N(P9)>0,OR(NOT(ISNUMBER(P10)),N(P10)<0,N(P10)>N(P8))),"⚠ La posición a de la carga puntual debe estar entre 0 y L",' +
+    'N(P12)<0,"⚠ La excentricidad e no puede ser negativa (pon 0 si la carga está centrada)",' +
+    'N(P13)<=0,"⚠ El ancho b debe ser mayor que 0 (la inercia sería nula)",' +
+    'N(P14)<=0,"⚠ El alto h debe ser mayor que 0 (la inercia sería nula)",' +
+    'N(P15)<=0,"⚠ El módulo de elasticidad E debe ser mayor que 0",' +
+    'N(P16)<=0,"⚠ El límite elástico σy debe ser mayor que 0",' +
+    'N(P17)<1,"⚠ El coeficiente de seguridad γ debe ser mayor o igual que 1",' +
+    `TRUE,"${TXT_OK}")`);
+  bordes_(zona_(sh, 18, 0, 40));
+  sh.setRowHeight(18, 26);
+
+  // --- PASO 2: ESQUEMA (lo dibuja construirEsquema_) ---------------------------------
+  encabezado_(sh, F_PASO2, 'PASO 2 · ESQUEMA DE LA VIGA VISTA DE LADO (se actualiza solo)');
+
+  // --- PASO 3: RESULTADOS ------------------------------------------------------------
+  encabezado_(sh, F_PASO3, 'PASO 3 · RESULTADOS (calculados automáticamente)');
+  cabeceraTabla_(sh, F_PASO3 + 1, [[0, 12, 'Magnitud'], [13, 17, 'Valor'], [18, 20, 'Unidad'], [21, 40, '¿Qué significa?']]);
+
+  // Posición (aproximada) de un máximo a partir de la tabla de puntos
+  const xDelMax = (rango) => `INDEX(${RX},MATCH(MAX(${rango}),${rango},0))`;
+
+  // Mmáx exacto: se evalúa M en x = a y donde V(x) = 0 a cada lado de la carga
+  const mMax = `LET(cp,N(P9),pa,IF(cp>0,N(P10),0),cq,N(P11),luz,P8,ra,${R.RA},` +
+    `xizq,IF(cq>0,ra/cq,-1),xder,IF(cq>0,(ra-cp)/cq,-1),` +
+    `mcarga,ra*pa-cq*pa^2/2,` +
+    `mizq,IF(AND(xizq>0,xizq<pa),ra*xizq-cq*xizq^2/2,0),` +
+    `mder,IF(AND(xder>pa,xder<luz),ra*xder-cq*xder^2/2-cp*(xder-pa),0),` +
+    `MAX(mcarga,mizq,mder))`;
+
+  // [etiqueta, fórmula, unidad, formato, explicación]
+  const resultados = [
+    ['Reacción en A  R_A', `=IF(${OK},N(P9)*(P8-N(P10))/P8+N(P11)*P8/2,"")`, 'kN', '0.00',
+      'Fuerza vertical, hacia arriba, que hace el apoyo A sobre la viga.'],
+    ['Reacción en B  R_B', `=IF(${OK},N(P9)*N(P10)/P8+N(P11)*P8/2,"")`, 'kN', '0.00',
+      `=IF(${OK},"Fuerza vertical del apoyo B. Comprueba: R_A + R_B = "&FIXED(${R.RA}+${R.RB},2,TRUE)&" kN = carga total (P + q·L).","")`],
+    ['Cortante máximo  |V|máx', `=IF(${OK},MAX(ABS(${R.RA}),ABS(${R.RB})),"")`, 'kN', '0.00',
+      'Mayor valor del esfuerzo cortante V(x). Con cargas hacia abajo aparece junto a un apoyo.'],
+    ['Momento flector máximo  Mmáx', `=IF(${OK},${mMax},"")`, 'kN·m', '0.00',
+      `=IF(${OK},"Mayor momento flector; se da en x ≈ "&FIXED(${xDelMax(RM)},2,TRUE)&" m. Es el valor que decide si la viga resiste.","")`],
+    ['Momento torsor máximo  Tmáx',
+      `=IF(${OK},(IF(AND(N(P9)>0,N(P10)>0),N(P9),0)+N(P11)*P8)*N(P12)/1000,"")`, 'kN·m', '0.00',
+      `=IF(${OK},IF(N(P12)=0,"Sin excentricidad (e = 0) las cargas no retuercen la viga: T = 0.",` +
+      `"Par que retuerce la viga junto al apoyo A: T = (P + q·L)·e. El apoyo A lo equilibra."),"")`],
+    ['Momento de inercia  I = b·h³/12', `=IF(${OK},P13*P14^3/12,"")`, 'mm⁴', '#,##0',
+      'Mide cuánto se opone la FORMA de la sección a flectar. Crece con h³.'],
+    ['Módulo resistente  W = I/(h/2)', `=IF(${OK},${R.I}/(P14/2),"")`, 'mm³', '#,##0',
+      'Relaciona momento y tensión: σmáx = Mmáx / W.'],
+    ['Tensión máxima de flexión  σmáx', `=IF(${OK},${R.M}*1E6*(P14/2)/${R.I},"")`, 'MPa', '0.00',
+      'Tensión normal máxima: tracción en la cara inferior y compresión en la superior.'],
+    ['Tensión admisible  σadm = σy/γ', `=IF(${OK},P16/P17,"")`, 'MPa', '0.00',
+      'Tensión máxima permitida: límite elástico dividido entre el coeficiente de seguridad.'],
+    ['Tensión de torsión  τmáx',
+      `=IF(${OK},IF(${R.T}=0,0,LET(lado,MIN(P13,P14),largo,MAX(P13,P14),${R.T}*1E6*(3+1.8*lado/largo)/(largo*lado^2))),"")`,
+      'MPa', '0.00',
+      'Tensión tangencial máxima por torsión (dato informativo: no entra en la verificación).'],
+    ['Flecha máxima  δmáx', `=IF(${OK},MAX(${RD}),"")`, 'mm', '0.00',
+      `=IF(${OK},"Mayor descenso de la viga; se produce en x ≈ "&FIXED(${xDelMax(RD)},2,TRUE)&" m (mira la deformada).","")`],
+    ['Flecha límite  L/300', `=IF(${OK},P8*1000/${LIMITE_FLECHA},"")`, 'mm', '0.00',
+      'Flecha máxima recomendada en edificación (rango comercial).']
+  ];
+  const filaRes1 = F_PASO3 + 2;
+  resultados.forEach((d, i) => {
+    const fila = filaRes1 + i;
+    poner_(bloque_(sh, fila, 0, 12), d[0]);
+    const v = bloque_(sh, fila, 13, 17);
+    poner_(v, d[1]);
+    v.setNumberFormat(d[3]).setBackground(AZUL_CLARO).setFontWeight('bold').setHorizontalAlignment('center');
+    poner_(bloque_(sh, fila, 18, 20), d[2]);
+    sh.getRange(fila, col_(18)).setHorizontalAlignment('center');
+    poner_(bloque_(sh, fila, 21, 40), d[4]);
+    sh.getRange(fila, col_(21)).setFontSize(9).setWrap(true).setFontColor('#404040');
+    sh.setRowHeight(fila, 28);
+  });
+  bordes_(zona_(sh, F_PASO3 + 1, 0, 40, resultados.length + 1));
+  zona_(sh, filaRes1, 0, 40, resultados.length).setVerticalAlignment('middle');
+
+  // --- PASO 4: AUTOEVALUACIÓN ----------------------------------------------------------
+  const f4 = F_PASO4;
+  encabezado_(sh, f4, 'PASO 4 · ¿ES SEGURA LA VIGA? (autoevaluación)');
+
+  poner_(bloque_(sh, f4 + 1, 0, 12), 'Resistencia (σmáx ≤ σadm)');
+  poner_(bloque_(sh, f4 + 1, 13, 40),
+    `=IF(${OK},IF(${R.S}<=${R.SA},"${TXT_SEGURA}","${TXT_RIESGO}"),"${TXT_NO_VALIDO}")`);
+  poner_(bloque_(sh, f4 + 2, 0, 12), 'Rigidez (δmáx ≤ L/300)');
+  poner_(bloque_(sh, f4 + 2, 13, 40),
+    `=IF(${OK},IF(${R.D}<=${R.DL},"${TXT_FLECHA_OK}","${TXT_FLECHA_KO}"),"")`);
+  zona_(sh, f4 + 1, 13, 13, 2).setFontSize(14).setFontWeight('bold').setHorizontalAlignment('center');
+  sh.setRowHeight(f4 + 1, 32);
+  sh.setRowHeight(f4 + 2, 30);
+
+  poner_(bloque_(sh, f4 + 3, 0, 12), 'Aprovechamiento  σmáx/σadm');
+  poner_(bloque_(sh, f4 + 3, 13, 17), `=IF(${OK},${R.S}/${R.SA},"")`);
+  sh.getRange(APROV).setNumberFormat('0.0%').setFontWeight('bold').setHorizontalAlignment('center');
+  poner_(bloque_(sh, f4 + 3, 18, 32), 'Coeficiente de seguridad real  n = σy/σmáx');
+  poner_(bloque_(sh, f4 + 3, 33, 37), `=IF(${OK},IF(${R.S}>0,P16/${R.S},"∞"),"")`);
+  sh.getRange(COEF).setNumberFormat('0.00').setFontWeight('bold').setHorizontalAlignment('center');
+
+  poner_(bloque_(sh, f4 + 4, 0, 12, 5), 'Retroalimentación');
+  poner_(bloque_(sh, f4 + 4, 13, 40, 5), formulaMensaje_());
+  zona_(sh, f4 + 4, 13, 40, 5).setBackground(GRIS_CLARO);
+  for (let f = f4 + 4; f <= f4 + 8; f++) sh.setRowHeight(f, 34);
+  zona_(sh, f4 + 1, 0, 40, 8).setVerticalAlignment('middle');
+  zona_(sh, f4 + 1, 0, 0, 8).setFontWeight('bold');
+  sh.getRange(f4 + 4, col_(0)).setVerticalAlignment('top');
+  sh.getRange(MSG).setWrap(true).setVerticalAlignment('top');
+  bordes_(zona_(sh, f4 + 1, 0, 40, 8));
+
+  // --- PASO 5: DIAGRAMAS ----------------------------------------------------------------
+  encabezado_(sh, F_PASO5, 'PASO 5 · DIAGRAMAS (mismo eje x que el esquema: x = 0 en A y x = L en B)');
+
+  // --- Notas ------------------------------------------------------------------------------
+  poner_(bloque_(sh, F_NOTAS, 0, 40), 'Convenio de signos: V > 0 si las fuerzas a la izquierda de la sección suben; ' +
+    'M > 0 si tracciona la fibra inferior (la viga se curva hacia abajo). La deformada se dibuja hacia abajo. ' +
+    'Torsión: el apoyo A impide que la viga gire sobre su eje y el B lo permite.');
+  poner_(bloque_(sh, F_NOTAS + 1, 0, 40), 'Hipótesis: material elástico-lineal, sección rectangular maciza, pequeñas deformaciones, ' +
+    'peso propio despreciado. Con P y q a la vez los efectos se suman (superposición). ' +
+    'La hoja «Datos» contiene los puntos de los diagramas: no es necesario tocarla.');
+  zona_(sh, F_NOTAS, 0, 40, 2).setFontStyle('italic').setFontSize(9).setFontColor('#595959').setWrap(true);
+  sh.setRowHeight(F_NOTAS, 30);
+  sh.setRowHeight(F_NOTAS + 1, 30);
+}
+
+
+/* =============================================================================
+ *  AYUDA VISUAL: SECCIÓN TRANSVERSAL CON b, h Y e
+ *  Dibujo (no a escala) hecho con celdas: rectángulo gris = sección,
+ *  ⊕ = eje de la viga, flecha roja = carga desplazada una distancia e.
+ * ============================================================================= */
+function construirAyudaSeccion_(sh) {
+  const f0 = F_AYUDA;
+  encabezado_(sh, f0, 'AYUDA VISUAL · ¿QUÉ SON b, h Y e? (la viga cortada y vista de frente)');
+
+  // Columnas del dibujo
+  const IZQ = 6, DER = 10, EJE = 8, CARGA = 10, COTA_H = 12;
+  const ponerEn = (fila, g, texto, color) => {
+    const c = sh.getRange(fila, col_(g));
+    c.setValue(texto).setHorizontalAlignment('center').setVerticalAlignment('middle');
+    if (color) c.setFontColor(color);
+    return c;
+  };
+
+  // Fila f0+1: cota de la excentricidad e (del eje a la carga)
+  ponerEn(f0 + 1, EJE, '├', MORADO);
+  ponerEn(f0 + 1, EJE + 1, 'e', MORADO).setFontWeight('bold');
+  ponerEn(f0 + 1, CARGA, '┤', MORADO);
+  const te = bloque_(sh, f0 + 1, CARGA + 1, 19);
+  poner_(te, '="e = "&FIXED(N(P12),0,TRUE)&" mm"');
+  te.setFontColor(MORADO).setFontWeight('bold').setVerticalAlignment('middle');
+
+  // Filas f0+2 y f0+3: eje (línea discontinua) y carga (flecha roja)
+  ponerEn(f0 + 2, EJE, '┆', '#595959');
+  ponerEn(f0 + 3, EJE, '┆', '#595959');
+  ponerEn(f0 + 2, CARGA, '│', ROJO_CARGA).setFontWeight('bold');
+  ponerEn(f0 + 3, CARGA, '▼', ROJO_CARGA).setFontWeight('bold').setFontSize(14);
+  const tc = bloque_(sh, f0 + 2, CARGA + 1, 19, 2);
+  poner_(tc, 'carga (P y/o q)');
+  tc.setFontColor(ROJO_CARGA).setFontWeight('bold').setVerticalAlignment('middle');
+
+  // Filas f0+4 .. f0+11: la sección (rectángulo gris)
+  const sup = f0 + 4, inf = f0 + 11, medio = f0 + 7;
+  const seccion = sh.getRange(sup, col_(IZQ), inf - sup + 1, DER - IZQ + 1);
+  seccion.setBackground('#BFBFBF');
+  seccion.setBorder(true, true, true, true, false, false, '#404040', SpreadsheetApp.BorderStyle.SOLID_THICK);
+  ponerEn(medio, EJE, '⊕', AZUL_OSCURO).setFontSize(16).setFontWeight('bold');
+  const tEje = bloque_(sh, medio + 1, IZQ, DER);
+  poner_(tEje, 'eje de la viga');
+  tEje.setFontSize(8).setHorizontalAlignment('center').setFontColor(AZUL_OSCURO);
+
+  // Cota vertical de h
+  for (let f = sup; f <= inf; f++) {
+    const s = f === sup ? '┬' : f === inf ? '┴' : f === medio ? 'h' : '│';
+    ponerEn(f, COTA_H, s, AZUL_OSCURO).setFontWeight(f === medio ? 'bold' : 'normal');
+  }
+  const th = bloque_(sh, medio, COTA_H + 1, 19);
+  poner_(th, '="h = "&FIXED(N(P14),0,TRUE)&" mm  (alto)"');
+  th.setFontColor(AZUL_OSCURO).setFontWeight('bold').setVerticalAlignment('middle');
+
+  // Cota horizontal de b
+  const fb = f0 + 12;
+  for (let g = IZQ; g <= DER; g++) {
+    const s = g === IZQ ? '├' : g === DER ? '┤' : g === EJE ? 'b' : '─';
+    ponerEn(fb, g, s, AZUL_OSCURO).setFontWeight(g === EJE ? 'bold' : 'normal');
+  }
+  const tb = bloque_(sh, f0 + 13, IZQ - 2, DER + 2);
+  poner_(tb, '="b = "&FIXED(N(P13),0,TRUE)&" mm  (ancho)"');
+  tb.setFontColor(AZUL_OSCURO).setFontWeight('bold').setHorizontalAlignment('center');
+  const nota = bloque_(sh, f0 + 13, 14, 19);
+  poner_(nota, '(dibujo no a escala)');
+  nota.setFontSize(8).setFontStyle('italic').setFontColor('#808080');
+
+  // Explicaciones a la derecha del dibujo
+  const textos = [
+    [1, 2, 'b = ANCHO: medida horizontal de la sección.'],
+    [3, 5, 'h = ALTO o CANTO: medida vertical. Es la que más influye: si duplicas h, ' +
+      'la viga es 8 veces más rígida (I = b·h³/12) y la tensión se divide entre 4.'],
+    [6, 9, 'e = EXCENTRICIDAD: distancia horizontal entre el eje de la viga (⊕, centro de la sección) ' +
+      'y la línea por donde bajan las cargas. Si e = 0 las cargas solo flectan la viga. ' +
+      'Si e > 0 además la RETUERCEN: aparece un momento torsor T = carga · e.'],
+    [10, 11, 'Ejemplo real: una viga de balcón o una marquesina con la carga colgada a un lado.'],
+    [12, 13, 'La posición a y la luz L se ven en el PASO 2 (la viga vista de lado).']
+  ];
+  textos.forEach(t => {
+    const r = bloque_(sh, f0 + t[0], 21, 40, t[1] - t[0] + 1);
+    poner_(r, t[2]);
+    r.setWrap(true).setVerticalAlignment('middle').setFontSize(10).setBackground('#FAFAFA');
+  });
+  bordes_(zona_(sh, f0 + 1, 21, 40, 13), false);
+  bordes_(zona_(sh, f0 + 1, 0, 19, 13), false);
+}
+
+
+/* =============================================================================
+ *  PASO 2: ESQUEMA DE LA VIGA VISTA DE LADO (celdas y fórmulas)
+ *  Cada columna g de la rejilla representa una posición x de la viga:
+ *    x = (g − 3) · L / 35   (g = 3 -> apoyo A ; g = 38 -> apoyo B)
+ * ============================================================================= */
+function construirEsquema_(sh) {
+  const D = HOJA_DATOS + '!';
+  const v = (n) => `${D}$I$${n}`;          // variable auxiliar de la hoja Datos
+  const ok = v(1), hayP = `(${v(3)}>0)`, hayQ = `(${v(5)}>0)`, cP = v(14);
+
+  // Carácter del texto 'txt' que cae en la columna g si el texto empieza en
+  // la columna 'ini'; si no le toca ningún carácter, devuelve 'resto'.
+  const letra = (g, txt, ini, resto) =>
+    `LET(car,IF(AND(${g}>=${ini},${g}<${ini}+LEN(${txt})),MID(${txt},${g}-${ini}+1,1),""),IF(car<>"",car,${resto}))`;
+
+  const f = F_PASO2;
+  const F_TORSOR = f + 1, F_TXT_Q = f + 2, F_TXT_P = f + 3, F_LINEA = f + 4, F_FLECHAS = f + 5;
+  const F_VIGA = f + 6, F_APOYOS = f + 7, F_NOMBRES = f + 8, F_COORD = f + 9;
+  const F_COTA_A = f + 10, F_COTA_L = f + 11, F_LEYENDA = f + 12;
+
+  const fT = [], fQ = [], fP = [], fLin = [], fFl = [], fA = [], fL = [];
+  for (let g = 0; g < N_COLS; g++) {
+    const enViga = `AND(${g}>=${G_A},${g}<=${G_B})`;
+    fT.push(`=IF(${ok},${letra(g, v(19), v(20), '""')},"")`);
+    fQ.push(`=IF(${ok},${letra(g, v(17), v(18), '""')},"")`);
+    fP.push(`=IF(${ok},${letra(g, v(15), v(16), '""')},"")`);
+    fLin.push(`=IF(${ok},IF(AND(${hayP},${g}=${cP}),"│",IF(AND(${hayQ},${enViga}),"─","")),"")`);
+    fFl.push(`=IF(${ok},IF(AND(${hayP},${g}=${cP}),"▼",IF(AND(${hayQ},${enViga},MOD(${g}-${G_A},2)=0),"↓","")),"")`);
+    const lineaA = `IF(${hayP},IF(${g}=${G_A},"├",IF(${g}=${cP},"┤",IF(AND(${g}>${G_A},${g}<${cP}),"─",""))),"")`;
+    fA.push(`=IF(${ok},${letra(g, v(21), v(22), lineaA)},"")`);
+    const lineaL = `IF(${g}=${G_A},"├",IF(${g}=${G_B},"┤",IF(AND(${g}>${G_A},${g}<${G_B}),"─","")))`;
+    fL.push(`=IF(${ok},${letra(g, v(23), v(24), lineaL)},"")`);
+  }
+  const fila = (n) => sh.getRange(n, col_(0), 1, N_COLS);
+  fila(F_TORSOR).setFormulas([fT]).setFontColor(MORADO).setFontWeight('bold');
+  fila(F_TXT_Q).setFormulas([fQ]).setFontColor(ROJO_CARGA).setFontWeight('bold');
+  fila(F_TXT_P).setFormulas([fP]).setFontColor(ROJO_CARGA).setFontWeight('bold').setFontSize(11);
+  fila(F_LINEA).setFormulas([fLin]).setFontColor(ROJO_CARGA).setFontWeight('bold');
+  fila(F_FLECHAS).setFormulas([fFl]).setFontColor(ROJO_CARGA).setFontWeight('bold').setFontSize(13);
+  fila(F_COTA_A).setFormulas([fA]).setFontColor(AZUL_OSCURO);
+  fila(F_COTA_L).setFormulas([fL]).setFontColor(AZUL_OSCURO);
+
+  // Viga (barra gris oscuro de A a B)
+  sh.getRange(F_VIGA, col_(G_A), 1, TRAMOS + 1).setBackground('#404040');
+  sh.setRowHeight(F_VIGA, 10);
+
+  // Apoyos, nombres y coordenadas (siempre en la misma posición)
+  sh.getRange(F_APOYOS, col_(G_A)).setValue('▲');
+  sh.getRange(F_APOYOS, col_(G_B)).setValue('▲');
+  fila(F_APOYOS).setFontColor('#1F77B4').setFontSize(14);
+  sh.getRange(F_NOMBRES, col_(G_A)).setValue('A');
+  sh.getRange(F_NOMBRES, col_(G_B)).setValue('B');
+  fila(F_NOMBRES).setFontWeight('bold').setFontSize(13).setFontColor('#1F77B4');
+  'x = 0'.split('').forEach((c, i) => {
+    if (c !== ' ') sh.getRange(F_COORD, col_(G_A - 2 + i)).setValue(c === '=' ? "'=" : c); });
+  'x = L'.split('').forEach((c, i) => {
+    if (c !== ' ') sh.getRange(F_COORD, col_(G_B - 2 + i)).setValue(c === '=' ? "'=" : c); });
+  fila(F_COORD).setFontColor('#595959').setFontSize(9);
+
+  zona_(sh, F_TORSOR, 0, 40, 11).setHorizontalAlignment('center').setVerticalAlignment('middle');
+
+  // Leyenda
+  const ley = bloque_(sh, F_LEYENDA, 0, 40);
+  poner_(ley, 'A = apoyo fijo (x = 0). B = apoyo móvil (x = L). La posición x se mide SIEMPRE desde A hacia la derecha. ' +
+    '▼ = carga puntual P.  ↓↓↓ = carga repartida q.  ↻ = torsión (si e > 0).');
+  ley.setWrap(true).setFontSize(9).setFontStyle('italic').setFontColor('#404040').setVerticalAlignment('middle');
+  sh.setRowHeight(F_LEYENDA, 32);
+  bordes_(zona_(sh, F_TORSOR, 0, 40, 11), false);
+}
+
+
+/**
+ * Mensaje pedagógico: distingue fallo por tensión, por flecha o por ambos,
+ * indica el canto h mínimo necesario (manteniendo b) y comenta la torsión.
+ *   resistencia: σ = 6M/(b·h²) ≤ σadm  ->  h ≥ √(6M/(b·σadm))
+ *   rigidez:     δ ∝ 1/h³              ->  h ≥ h·(δ/δlím)^(1/3)
+ */
+function formulaMensaje_() {
+  const NL = '&CHAR(10)&';
+  const S = R.S, SA = R.SA, DD = R.D, DL = R.DL, M = R.M;
+  return '=IF(NOT(' + OK + '),' +
+    '"Corrige el dato señalado en «Comprobación de los datos». Mientras haya datos no válidos no se calculan resultados ni diagramas.",' +
+    `IF(${M}<=0,` +
+    '"La carga está aplicada justo sobre un apoyo: se transmite directamente a él y la viga no flecta ' +
+    '(M = 0, σ = 0 y flecha nula). Mueve la carga hacia el centro del vano y observa cómo crece el momento.",' +
+    `LET(ts,FIXED(${S},2,TRUE),tsa,FIXED(${SA},2,TRUE),td,FIXED(${DD},2,TRUE),tdl,FIXED(${DL},2,TRUE),` +
+    `hs,SQRT(6*${M}*1E6/(P13*${SA})),hd,P14*(${DD}/${DL})^(1/3),` +
+    `tors,IF(${R.T}>0,CHAR(10)&"TORSIÓN: la excentricidad e = "&FIXED(P12,0,TRUE)&" mm retuerce la viga con Tmáx = "&FIXED(${R.T},2,TRUE)&" kN·m y produce τ ≈ "&FIXED(${R.TAU},2,TRUE)&" MPa (dato informativo).",""),` +
+    'IFS(' +
+    // 1) Cumple todo
+    `AND(${S}<=${SA},${DD}<=${DL}),` +
+    '"¡CORRECTO! La viga cumple a RESISTENCIA (σmáx = "&ts&" MPa ≤ σadm = "&tsa&" MPa) y a RIGIDEZ ' +
+    `(δmáx = "&td&" mm ≤ L/300 = "&tdl&" mm). Coeficiente de seguridad real n = "&FIXED(P16/${S},2,TRUE)&"."` + NL +
+    '"RETO DE OPTIMIZACIÓN: con b = "&FIXED(P13,0,TRUE)&" mm, el canto mínimo que cumple ambos criterios es ' +
+    'h ≥ "&FIXED(MAX(hs,hd),0,TRUE)&" mm. ¿Puedes ahorrar material sin perder seguridad?",' +
+    // 2) Falla la tensión (con o sin flecha)
+    `${S}>${SA},` +
+    `"FALLO POR TENSIÓN EXCESIVA: σmáx = "&ts&" MPa > σadm = "&tsa&" MPa (aprovechamiento "&FIXED(100*${S}/${SA},0,TRUE)&"%). ` +
+    'La sección no resiste el momento flector máximo con el coeficiente de seguridad exigido."' + NL +
+    '"CÓMO CORREGIRLO: aumenta el canto h (la tensión disminuye con h²; con b = "&FIXED(P13,0,TRUE)&" mm necesitas ' +
+    'h ≥ "&FIXED(hs,0,TRUE)&" mm), aumenta el ancho b, reduce las cargas o la luz, o elige un material con mayor σy."' + NL +
+    `IF(${DD}<=${DL},` +
+    '"La flecha sí es admisible (δmáx = "&td&" mm ≤ "&tdl&" mm): el problema es solo de RESISTENCIA.",' +
+    '"Además, la FLECHA está fuera de rango comercial: δmáx = "&td&" mm > L/300 = "&tdl&" mm ' +
+    '(por rigidez necesitarías h ≥ "&FIXED(hd,0,TRUE)&" mm)."),' +
+    // 3) Solo falla la flecha
+    'TRUE,' +
+    '"FALLO POR RIGIDEZ (FLECHA FUERA DE RANGO COMERCIAL): la viga resiste (σmáx = "&ts&" MPa ≤ σadm = "&tsa&" MPa), ' +
+    'pero se deforma demasiado: δmáx = "&td&" mm > L/300 = "&tdl&" mm."' + NL +
+    '"CÓMO CORREGIRLO: la flecha es inversamente proporcional a E·I. Aumenta el canto h (I crece con h³; ' +
+    'necesitas h ≥ "&FIXED(hd,0,TRUE)&" mm) o usa un material más rígido (mayor E). ' +
+    'Ojo: un material con mayor σy pero igual E NO reduce la flecha."' +
+    ')&tors)))';
+}
+
+
+/* =============================================================================
+ *  HOJA DATOS: variables auxiliares (columna I) y 100 puntos de
+ *  V(x), M(x), T(x) y flecha δ(x) (columnas A..F)
+ * ============================================================================= */
+function construirDatos_(sh) {
+  asegurarTamano_(sh, N_FILAS + 5, 12);
+  const D = HOJA_DASH + '!';
+  const ULT = N_PUNTOS - 1;
+
+  // Variables auxiliares (etiqueta en H, valor en I)
+  const aux = [
+    ['¿Datos válidos?', `=${D}${CHK}="${TXT_OK}"`],                                   // I1
+    ['L (m)', `=N(${D}P8)`],                                                            // I2
+    ['P (kN)', `=N(${D}P9)`],                                                           // I3
+    ['a (m)', `=IF($I$3>0,N(${D}P10),0)`],                                              // I4
+    ['q (kN/m)', `=N(${D}P11)`],                                                        // I5
+    ['R_A (kN)', `=IF($I$1,${D}${R.RA},0)`],                                            // I6
+    ['Δx (m)', `=IF($I$1,$I$2/${ULT},0)`],                                              // I7
+    ['¿Salto en x = a?', '=AND($I$1,$I$3>0,$I$4>0,$I$4<$I$2)'],                         // I8
+    ['Nº puntos con x < a', `=IF($I$8,SUMPRODUCT(--(SEQUENCE(${N_PUNTOS},1,0)*$I$7<$I$4)),${N_PUNTOS})`], // I9
+    ['e (mm)', `=N(${D}P12)`],                                                          // I10
+    ['Par puntual P·e (kN·m)', '=$I$3*$I$10/1000'],                                     // I11
+    ['Par repartido q·e (kN·m/m)', '=$I$5*$I$10/1000'],                                 // I12
+    ['E·I (N·mm²)', `=IF($I$1,N(${D}P15)*1000*${D}${R.I},1)`],                          // I13
+    // --- Esquema del PASO 2 ---
+    ['Columna de P en el esquema', `=IF(AND($I$1,$I$3>0),${G_A}+ROUND($I$4/$I$2*${TRAMOS}),-1)`], // I14
+    ['Texto de P', '=IF(AND($I$1,$I$3>0),"P = "&FIXED($I$3,2,TRUE)&" kN","")'],                     // I15
+    ['Inicio texto P', `=MIN(MAX($I$14-INT(LEN($I$15)/2),0),${N_COLS}-LEN($I$15))`],                  // I16
+    ['Texto de q', '=IF(AND($I$1,$I$5>0),"q = "&FIXED($I$5,2,TRUE)&" kN/m (de A a B)","")'],          // I17
+    ['Inicio texto q', `=${G_CENTRO}-INT(LEN($I$17)/2)`],                                              // I18
+    ['Texto del torsor', '=IF(OR(NOT($I$1),$I$10<=0),"","↻ torsión: T = "&FIXED(IF($I$8,$I$11,0)+$I$12*$I$2,2,TRUE)&" kN·m junto a A")'], // I19
+    ['Inicio texto torsor', `=${G_CENTRO}-INT(LEN($I$19)/2)`],                                         // I20
+    ['Texto cota a', '=IF(AND($I$1,$I$3>0)," a = "&FIXED($I$4,2,TRUE)&" m ","")'],                    // I21
+    ['Inicio texto cota a', `=MIN(MAX(ROUND((${G_A}+$I$14)/2)-INT(LEN($I$21)/2),${G_A}),${N_COLS}-LEN($I$21))`], // I22
+    ['Texto cota L', '=" L = "&FIXED($I$2,2,TRUE)&" m "'],                                            // I23
+    ['Inicio texto cota L', `=${G_CENTRO}-INT(LEN($I$23)/2)`]                                         // I24
+  ];
+  sh.getRange(1, 8, aux.length, 1).setValues(aux.map(r => [r[0]]));
+  sh.getRange(1, 9, aux.length, 1).setFormulas(aux.map(r => [r[1]]));
+  sh.getRange(1, 8, aux.length, 2).setFontColor('#595959');
+  sh.getRange('K1').setValue('Hoja auxiliar del simulador: no es necesario modificarla.')
+    .setFontStyle('italic').setFontColor('#C00000');
+
+  sh.getRange('A1:F1').setValues([['x (m)', 'V(x) (kN)', 'M(x) (kN·m)', 'T(x) (kN·m)',
+    'δ(x) (mm)', 'Deformada (mm)']]).setFontWeight('bold');
+
+  // Fila r (1..102): puntos a la izquierda de a, los dos puntos del salto en
+  // x = a y el resto hasta L. Sin salto se repite el último punto.
+  const formulas = [];
+  for (let r = 1; r <= N_FILAS; r++) {
+    const fila = r + 1;
+    const X = `A${fila}`;
+    const x = `=IF(NOT($I$1),"",IF($I$8,IF(${r}<=$I$9,(${r}-1)*$I$7,IF(${r}<=$I$9+2,$I$4,(${r}-3)*$I$7)),MIN(${r}-1,${ULT})*$I$7))`;
+    // V(x) = R_A − q·x − P (a la derecha de la carga)
+    const v = `=IF(NOT($I$1),"",$I$6-$I$5*${X}-IF($I$8,IF(${r}<=$I$9+1,0,$I$3),IF(AND($I$3>0,$I$4<=0),$I$3,0)))`;
+    // M(x) = R_A·x − q·x²/2 − P·(x − a) a la derecha de la carga
+    const m = `=IF(NOT($I$1),"",$I$6*${X}-$I$5*${X}^2/2-$I$3*MAX(${X}-$I$4,0))`;
+    // T(x): A impide el giro y B no -> T = q·e·(L − x) + P·e entre A y la carga
+    const t = `=IF(NOT($I$1),"",$I$12*($I$2-${X})+IF($I$8,IF(${r}<=$I$9+1,$I$11,0),IF(AND($I$3>0,$I$4>=$I$2),$I$11,0)))`;
+    // Flecha δ(x) en mm (hacia abajo), superposición de P y q
+    const d = `=IF(NOT($I$1),"",LET(xm,${X}*1000,lm,$I$2*1000,am,$I$4*1000,bm,lm-am,pn,$I$3*1000,ei,$I$13,` +
+      `IF(xm<=am,pn*bm*xm*(lm^2-bm^2-xm^2),pn*am*(lm-xm)*(lm^2-am^2-(lm-xm)^2))/(6*lm*ei)` +
+      `+$I$5*xm*(lm^3-2*lm*xm^2+xm^3)/(24*ei)))`;
+    const def = `=IF(NOT($I$1),"",-E${fila})`;
+    formulas.push([x, v, m, t, d, def]);
+  }
+  sh.getRange(2, 1, N_FILAS, 6).setFormulas(formulas).setNumberFormat('0.000');
+  sh.setColumnWidths(1, 6, 100);
+  sh.setColumnWidth(8, 230);
+}
+
+
+/* =============================================================================
+ *  GRÁFICOS: se eliminan y se recrean (nunca se duplican)
+ * ============================================================================= */
+function dibujarGraficos_(dash, datos) {
+  dash.getCharts().forEach(c => dash.removeChart(c));
+
+  const ok = datos.getRange('I1').getValue() === true;
+  const L = Number(datos.getRange('I2').getValue()) || 1;
+  const val = (a1) => dash.getRange(a1).getDisplayValue();
+  const rango = (c) => datos.getRange(1, c, N_FILAS + 1, 1);
+  const sufijo = (txt) => ok ? txt : '  (corrige los datos)';
+
+  // Cortante y torsor: tramos rectos (los saltos bajo la carga deben verse
+  // verticales). Momento y deformada: curvas suavizadas.
+  const graficos = [
+    [2, 'Esfuerzo cortante V(x)' + sufijo('   ·   |V|máx = ' + val(R.V) + ' kN'), 'V (kN)', '#1F77B4', false],
+    [3, 'Momento flector M(x)' + sufijo('   ·   Mmáx = ' + val(R.M) + ' kN·m'), 'M (kN·m)', '#D62728', true],
+    [4, 'Momento torsor T(x)' + sufijo('   ·   Tmáx = ' + val(R.T) + ' kN·m'), 'T (kN·m)', MORADO, false],
+    [6, 'Deformada de la viga (hacia abajo)' + sufijo('   ·   δmáx = ' + val(R.D) + ' mm  (límite L/300 = ' + val(R.DL) + ' mm)'),
+      'descenso (mm)', VERDE_DEF, true]
+  ];
+  graficos.forEach((g, i) => {
+    dash.insertChart(construirGrafico_(dash, rango(1), rango(g[0]), FILAS_GRAF[i], g[1], g[2], g[3], g[4], L));
+  });
+}
+
+function construirGrafico_(dash, rangoX, rangoY, fila, titulo, tituloY, color, suavizar, L) {
+  return dash.newChart()
+    .setChartType(Charts.ChartType.LINE)          // eje X numérico continuo (XY)
+    .addRange(rangoX)
+    .addRange(rangoY)
+    .setMergeStrategy(Charts.ChartMergeStrategy.MERGE_COLUMNS)
+    .setNumHeaders(1)
+    .setPosition(fila, col_(0), 0, 0)
+    .setOption('title', titulo)
+    .setOption('legend.position', 'none')
+    .setOption('colors', [color])
+    .setOption('lineWidth', 3)
+    .setOption('curveType', suavizar ? 'function' : 'none')
+    .setOption('treatLabelsAsText', false)
+    .setOption('hAxis.title', 'x (m), medida desde el apoyo A')
+    .setOption('hAxis.viewWindow.min', 0)
+    .setOption('hAxis.viewWindow.max', L)
+    .setOption('vAxis.title', tituloY)
+    // Zona de dibujo alineada con el esquema (A en la columna 3, B en la 38)
+    .setOption('chartArea.left', Math.round((G_A + 0.5) * ANCHO_CELDA))
+    .setOption('chartArea.width', TRAMOS * ANCHO_CELDA)
+    .setOption('width', N_COLS * ANCHO_CELDA)
+    .setOption('height', 285)
+    .build();
+}
+
+
+/* =============================================================================
+ *  VALIDACIÓN DE DATOS Y FORMATO CONDICIONAL
+ * ============================================================================= */
+function aplicarValidaciones_(sh) {
+  const mayorQue = (n, ayuda) => SpreadsheetApp.newDataValidation()
+    .requireNumberGreaterThan(n).setAllowInvalid(true).setHelpText(ayuda).build();
+  const mayorIgual = (n, ayuda) => SpreadsheetApp.newDataValidation()
+    .requireNumberGreaterThanOrEqualTo(n).setAllowInvalid(true).setHelpText(ayuda).build();
+
+  [IN.L, IN.b, IN.h, IN.E, IN.fy].forEach(a =>
+    sh.getRange(a).setDataValidation(mayorQue(0, 'Introduce un número mayor que 0.')));
+  sh.getRange(IN.P).setDataValidation(mayorIgual(0, 'Pon 0 si no hay carga puntual.'));
+  sh.getRange(IN.q).setDataValidation(mayorIgual(0, 'Pon 0 si no hay carga repartida.'));
+  sh.getRange(IN.a).setDataValidation(mayorIgual(0, 'a debe estar entre 0 y L.'));
+  sh.getRange(IN.e).setDataValidation(mayorIgual(0, 'e = 0 si la carga está centrada en la viga.'));
+  sh.getRange(IN.g).setDataValidation(mayorIgual(1, 'γ debe ser mayor o igual que 1.'));
+}
+
+function aplicarFormatoCondicional_(sh) {
+  const estado = sh.getRange(F_PASO4 + 1, col_(13), 1, 28);
+  const flecha = sh.getRange(F_PASO4 + 2, col_(13), 1, 28);
+  const datos = sh.getRange(18, col_(14), 1, 27);
+  const regla = (rango, texto, colorTexto, fondo) => SpreadsheetApp.newConditionalFormatRule()
+    .whenTextEqualTo(texto).setFontColor(colorTexto).setBackground(fondo).setBold(true)
+    .setRanges([rango]).build();
+  const VERDE = ['#008000', '#E2EFDA'];
+  const ROJO = ['#C00000', '#FCE4D6'];
+  const NARANJA = ['#9C5700', '#FFEB9C'];
+
+  // Posición a en gris si no hay carga puntual
+  const filaA = FILA_IN_1 + 2;
+  const grisA = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=N($P$9)=0').setBackground('#E7E6E6').setFontColor('#A6A6A6')
+    .setRanges([sh.getRange(filaA, col_(14), 1, 5), sh.getRange(filaA, col_(22), 1, 19)]).build();
+
+  sh.setConditionalFormatRules([
+    regla(estado, TXT_SEGURA, ...VERDE),
+    regla(estado, TXT_RIESGO, ...ROJO),
+    regla(estado, TXT_NO_VALIDO, ...NARANJA),
+    regla(flecha, TXT_FLECHA_OK, ...VERDE),
+    regla(flecha, TXT_FLECHA_KO, ...ROJO),
+    regla(datos, TXT_OK, ...VERDE),
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenFormulaSatisfied('=' + NO_OK)
+      .setFontColor(NARANJA[0]).setBackground(NARANJA[1]).setBold(true)
+      .setRanges([datos]).build(),
+    grisA
+  ]);
+}
+
+
+/* =============================================================================
+ *  UTILIDADES
+ * ============================================================================= */
+
+// Columna de la hoja que corresponde a la columna g de la rejilla (g = 0 -> B)
+function col_(g) {
+  return 2 + g;
+}
+
+// Rango de la rejilla (sin combinar)
+function zona_(sh, fila, g1, g2, filas) {
+  return sh.getRange(fila, col_(g1), filas || 1, g2 - g1 + 1);
+}
+
+// Rango de la rejilla combinado en una sola celda
+function bloque_(sh, fila, g1, g2, filas) {
+  const r = zona_(sh, fila, g1, g2, filas);
+  if (r.getNumColumns() > 1 || r.getNumRows() > 1) r.merge();
+  return r;
+}
+
+// Escribe un valor o una fórmula (si empieza por "=") en la primera celda
+function poner_(rango, contenido) {
+  const c = rango.getCell(1, 1);
+  if (typeof contenido === 'string' && contenido.charAt(0) === '=') c.setFormula(contenido);
+  else c.setValue(contenido);
+  return rango;
+}
+
+function encabezado_(sh, fila, texto) {
+  const r = bloque_(sh, fila, 0, N_COLS - 1);
+  poner_(r, texto);
+  r.setFontWeight('bold').setFontSize(12).setFontColor('#FFFFFF')
+    .setBackground(AZUL_OSCURO).setVerticalAlignment('middle');
+  sh.setRowHeight(fila, 28);
+}
+
+function cabeceraTabla_(sh, fila, columnas) {
+  columnas.forEach(c => {
+    const r = bloque_(sh, fila, c[0], c[1]);
+    poner_(r, c[2]);
+    r.setFontWeight('bold').setBackground('#D9E1F2').setHorizontalAlignment('center');
+  });
+}
+
+// Devuelve la hoja vacía y sin formatos (la crea si no existe)
+function prepararHoja_(ss, nombre) {
+  let sh = ss.getSheetByName(nombre);
+  if (!sh) {
+    sh = ss.insertSheet(nombre);
+  } else {
+    sh.getCharts().forEach(c => sh.removeChart(c));
+    const todo = sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns());
+    todo.breakApart();
+    todo.clearDataValidations();
+    sh.clearConditionalFormatRules();
+    sh.clear();
+    sh.setRowHeights(1, sh.getMaxRows(), 21);
+  }
+  return sh;
+}
+
+// Borra la "Hoja 1" que Google crea por defecto si está vacía
+function eliminarHojaVaciaInicial_(ss) {
+  ss.getSheets().forEach(sh => {
+    const nombre = sh.getName();
+    if (nombre !== HOJA_DASH && nombre !== HOJA_DATOS &&
+        /^(Hoja|Sheet)\s?1$/i.test(nombre) && sh.getLastRow() === 0) {
+      ss.deleteSheet(sh);
+    }
+  });
+}
+
+function asegurarTamano_(sh, filas, columnas) {
+  if (sh.getMaxRows() < filas) sh.insertRowsAfter(sh.getMaxRows(), filas - sh.getMaxRows());
+  if (sh.getMaxColumns() < columnas) sh.insertColumnsAfter(sh.getMaxColumns(), columnas - sh.getMaxColumns());
+}
+
+// Bordes del rango (con o sin líneas interiores)
+function bordes_(rango, interiores) {
+  const dentro = interiores !== false;
+  rango.setBorder(true, true, true, true, dentro, dentro, GRIS_BORDE, SpreadsheetApp.BorderStyle.SOLID);
+}
